@@ -328,7 +328,8 @@ final class SyncService {
             if rows.isEmpty { break }
 
             rawScanned += rows.count
-            let kept = rows.filter { !SmsFilter.isExcluded(address: $0.handleAddress) }
+            // Empty body = attributedBody blob we couldn't decode; nothing to upload.
+            let kept = rows.filter { !$0.body.isEmpty && !SmsFilter.isExcluded(address: $0.handleAddress) }
             staged.append(contentsOf: kept.map { $0.toSmsExport() })
 
             if let maxRow = rows.map(\.rowId).max() {

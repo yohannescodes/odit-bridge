@@ -69,7 +69,7 @@ final class ChatDB {
             FROM message m
             JOIN handle h ON m.handle_id = h.ROWID
             WHERE m.ROWID > ?
-              AND m.text IS NOT NULL
+              AND (m.text IS NOT NULL OR m.attributedBody IS NOT NULL)
               AND m.service = 'SMS';
             """
         var stmt: OpaquePointer?
@@ -121,12 +121,13 @@ final class ChatDB {
                 m.date,
                 m.is_from_me,
                 m.service,
-                m.is_read
+                m.is_read,
+                m.attributedBody
             FROM message m
             JOIN handle h ON m.handle_id = h.ROWID
             WHERE m.ROWID > ?
               AND m.ROWID <= ?
-              AND m.text IS NOT NULL
+              AND (m.text IS NOT NULL OR m.attributedBody IS NOT NULL)
               AND m.service = 'SMS'
             ORDER BY m.ROWID ASC
             LIMIT ?;
@@ -148,11 +149,27 @@ final class ChatDB {
             let rowId = sqlite3_column_int64(stmt, 0)
             let guid = sqlite3_column_text(stmt, 1).map { String(cString: $0) }
             let handleId = sqlite3_column_int64(stmt, 2)
-            guard let addressC = sqlite3_column_text(stmt, 3),
-                  let bodyC = sqlite3_column_text(stmt, 4)
-            else { continue }
+            guard let addressC = sqlite3_column_text(stmt, 3) else { continue }
             let address = String(cString: addressC)
-            let body = String(cString: bodyC).replacingOccurrences(of: "\0", with: "")
+
+            // Newer macOS versions store the message body only in the
+            // `attributedBody` typedstream blob, leaving `text` NULL. Rows
+            // whose body can't be recovered still come back (with an empty
+            // body, filtered out by the caller) so pagination cursors always
+            // advance past every scanned rowid.
+            let text = sqlite3_column_text(stmt, 4).map {
+                String(cString: $0).replacingOccurrences(of: "\0", with: "")
+            }
+            let body: String
+            if let text, !text.isEmpty {
+                body = text
+            } else if sqlite3_column_type(stmt, 9) == SQLITE_BLOB,
+                      let blob = sqlite3_column_blob(stmt, 9) {
+                let data = Data(bytes: blob, count: Int(sqlite3_column_bytes(stmt, 9)))
+                body = AttributedBody.extractText(from: data) ?? ""
+            } else {
+                body = ""
+            }
             let dateNanos = sqlite3_column_int64(stmt, 5)
             let isFromMe = sqlite3_column_int(stmt, 6) == 1
             let service = sqlite3_column_text(stmt, 7).map { String(cString: $0) }
@@ -171,5 +188,42 @@ final class ChatDB {
             ))
         }
         return rows
+    }
+}
+
+// Extracts the plain-text body from chat.db's `attributedBody` column — a
+// typedstream-encoded NSAttributedString. NSUnarchiver (the system decoder
+// for typedstream) isn't exposed to Swift, so we parse the fragment we need
+// by hand: the string payload sits right after the "NSString" class name,
+// 5 bytes of stream control codes, then a length marker, then UTF-8 bytes.
+// Same layout every chat.db exporter relies on (imessage-exporter et al.).
+enum AttributedBody {
+    static func extractText(from data: Data) -> String? {
+        guard let marker = data.range(of: Data("NSString".utf8)) else { return nil }
+        var i = marker.upperBound + 5
+        guard i < data.count else { return nil }
+
+        // Length is typedstream variable-width: < 0x80 inline; 0x81 → uint16
+        // little-endian follows; 0x82 → uint32 little-endian follows.
+        let length: Int
+        switch data[i] {
+        case 0x81:
+            guard i + 2 < data.count else { return nil }
+            length = Int(data[i + 1]) | Int(data[i + 2]) << 8
+            i += 3
+        case 0x82:
+            guard i + 4 < data.count else { return nil }
+            length = Int(data[i + 1]) | Int(data[i + 2]) << 8
+                | Int(data[i + 3]) << 16 | Int(data[i + 4]) << 24
+            i += 5
+        default:
+            length = Int(data[i])
+            i += 1
+        }
+        guard length > 0, i + length <= data.count else { return nil }
+
+        let text = String(decoding: data.subdata(in: i..<(i + length)), as: UTF8.self)
+            .replacingOccurrences(of: "\0", with: "")
+        return text.isEmpty ? nil : text
     }
 }
