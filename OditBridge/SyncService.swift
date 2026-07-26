@@ -404,6 +404,9 @@ final class SyncService {
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        // The v2 /sync routes are behind deviceOrSessionAuth: a POST without this
+        // header falls through to session-cookie auth and 401s (we have no cookie).
+        request.setValue(settings.clientId, forHTTPHeaderField: "x-odit-device-id")
 
         var attempt = 0
         while true {
@@ -447,6 +450,8 @@ final class SyncService {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        // Same as uploadChunk: /sync/finalize needs device-header auth or it 401s.
+        request.setValue(settings.clientId, forHTTPHeaderField: "x-odit-device-id")
         request.httpBody = try JSONEncoder().encode(["clientId": settings.clientId])
 
         do {
